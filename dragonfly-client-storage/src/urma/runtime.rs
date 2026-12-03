@@ -172,7 +172,12 @@ impl ReadRuntimeConfig {
             max_outstanding_per_peer: read.max_outstanding_per_peer as usize,
             max_outstanding_per_piece: read.max_outstanding_per_piece as usize,
             buffer_alignment: 4096,
-            source_workers: read.source_workers as usize,
+            // Cached preparation may fault/copy a whole Region. Never run it
+            // on the thread responsible for READ CQEs and control progress.
+            source_workers: (read.source_workers as usize).max(usize::from(
+                read.registration.mode
+                    == dragonfly_client_config::dfdaemon::UrmaRegistrationMode::Cached,
+            )),
             cached_source_backing: read.registration.backing,
             provider_revocation_validated: read.provider_revocation_validated,
             control_bytes: read.control_bytes.as_u64(),
@@ -1253,6 +1258,11 @@ mod native {
                         super::super::read_source_cache::CacheError::Missing => {
                             Error::SourceCacheMiss
                         }
+                        super::super::read_source_cache::CacheError::Registry(
+                            super::super::read_registry::OwnerError::Capacity,
+                        ) => Error::SourceCacheCapacity {
+                            available_bytes: self.read.owners.available_source_bytes(),
+                        },
                         other => Error::Protocol(other.to_string()),
                     })
             })();
@@ -1278,40 +1288,14 @@ mod native {
                         let _ = self.read.owners.reject_worker_source(claim.source);
                     }
                 } else {
-                    // Baseline sourceWorkers=0 remains synchronous. There is no
-                    // shared Storage/Fabric mutex held across mmap or native calls.
-                    let mapped = unsafe {
-                        super::super::ffi::read::source::ReadSourceMemory::from_file(
-                            &claim.file,
-                            claim.range.start,
-                            claim.range.end - claim.range.start,
-                            self.cached_source_backing,
-                        )
-                    };
-                    match mapped {
-                        Ok(mapped) => {
-                            if let Some(native) = self.native.as_mut() {
-                                let backing = ReadBacking::new(mapped, ());
-                                let result = unsafe {
-                                    self.read.owners.register_cached_source(
-                                        claim.source,
-                                        native,
-                                        backing,
-                                        request.token,
-                                    )
-                                };
-                                if let Err(error) = result {
-                                    tracing::warn!(source_id = ?claim.source, %error, "cached source registration retained or rejected");
-                                }
-                            } else {
-                                let _ = self.read.owners.reject_worker_source(claim.source);
-                            }
-                        }
-                        Err(error) => {
-                            let _ = self.read.owners.reject_worker_source(claim.source);
-                            tracing::warn!(source_id = ?claim.source, %error, "cached source mapping rejected");
-                        }
-                    }
+                    // A manually constructed RuntimeConfig must also select
+                    // workers before admitting Cached sources. Never copy or
+                    // register on the owner as an implicit fallback.
+                    let _ = self.read.owners.reject_worker_source(claim.source);
+                    let _ = reply.send(Err(Error::InvalidConfiguration(
+                        "Cached sources require a Source worker".into(),
+                    )));
+                    return;
                 }
             }
             // No resource guard: the cache owns the physical registration even
@@ -2447,6 +2431,38 @@ mod tests {
             max_msg_size: u64::MAX,
             max_read_size: 0,
             max_write_size: 0,
+        }
+    }
+
+    #[test]
+    fn cached_mode_always_dispatches_preparation_to_a_worker() {
+        use dragonfly_client_config::dfdaemon::{
+            UrmaReadServer, UrmaRegistrationMode, UrmaSourceBacking,
+        };
+        let mut config = UrmaReadServer::default();
+        assert_eq!(
+            ReadRuntimeConfig::try_from_config(&config)
+                .unwrap()
+                .source_workers,
+            0
+        );
+        config.registration.mode = UrmaRegistrationMode::Cached;
+        for backing in [UrmaSourceBacking::File, UrmaSourceBacking::Anonymous] {
+            config.registration.backing = backing;
+            assert_eq!(
+                ReadRuntimeConfig::try_from_config(&config)
+                    .unwrap()
+                    .source_workers,
+                1
+            );
+            config.source_workers = 2;
+            assert_eq!(
+                ReadRuntimeConfig::try_from_config(&config)
+                    .unwrap()
+                    .source_workers,
+                2
+            );
+            config.source_workers = 0;
         }
     }
 

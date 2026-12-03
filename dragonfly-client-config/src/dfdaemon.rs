@@ -1087,9 +1087,6 @@ pub enum UrmaRegistrationMode {
 pub enum UrmaSourceBacking {
     #[default]
     File,
-    /// Best-effort synchronous file THP collapse before Cached registration.
-    #[serde(rename = "file-collapse")]
-    FileCollapse,
     Anonymous,
 }
 
@@ -1138,8 +1135,10 @@ pub struct UrmaReadServer {
     #[serde(default)]
     pub provider_revocation_validated: bool,
 
-    /// Source native workers. Zero preserves the owner-thread baseline; 1–16
-    /// offload registration and cleanup. Requires a provider supporting distinct
+    /// Source native workers. In Piece mode zero preserves the owner-thread
+    /// baseline. In Cached mode zero automatically uses one worker, keeping
+    /// Region mmap/copy/registration off the Fabric owner. 1–16 selects the
+    /// explicit worker count. Requires a provider supporting distinct
     /// Segment operations concurrently on the same context.
     #[serde(default)]
     #[validate(range(min = 0, max = 16))]
@@ -2299,15 +2298,12 @@ mod tests {
         .unwrap();
         assert_eq!(anonymous.registration.backing, UrmaSourceBacking::Anonymous);
         assert!(anonymous.validate().is_ok());
-        let collapsed: UrmaReadServer = serde_yaml::from_str(
-            "registration:\n  mode: cached\n  backing: file-collapse\n  maxRegionBytes: 256MiB\n",
+        // Removed experimental backings must fail parsing rather than silently
+        // change the requested memory registration behavior.
+        assert!(serde_yaml::from_str::<UrmaReadServer>(
+            "registration:\n  mode: cached\n  backing: file-collapse\n"
         )
-        .unwrap();
-        assert_eq!(
-            collapsed.registration.backing,
-            UrmaSourceBacking::FileCollapse
-        );
-        assert!(collapsed.validate().is_ok());
+        .is_err());
         assert!(
             serde_yaml::from_str::<UrmaReadServer>("registration:\n  backing: typo\n").is_err()
         );

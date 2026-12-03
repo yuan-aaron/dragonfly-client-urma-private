@@ -32,47 +32,7 @@ impl ReadSourceMemory {
         backing: dragonfly_client_config::dfdaemon::UrmaSourceBacking,
     ) -> dragonfly_client_core::Result<Self> {
         let mapped = unsafe { file.map_range(offset, length) }?;
-        if backing != dragonfly_client_config::dfdaemon::UrmaSourceBacking::Anonymous {
-            if backing == dragonfly_client_config::dfdaemon::UrmaSourceBacking::FileCollapse {
-                // Only Cached misses (and explicit probes) enter this path. Run
-                // before native registration pins the pages; failure keeps the
-                // same valid file mapping, including partially collapsed ranges.
-                let started = std::time::Instant::now();
-                let hint_errno = madvise_source(mapped.as_slice(), libc::MADV_HUGEPAGE);
-                let outcome = collapse_with_writeback(
-                    || madvise_source(mapped.as_slice(), libc::MADV_COLLAPSE),
-                    || file.writeback_range(offset, length),
-                );
-                let errno = outcome.errno;
-                let elapsed_ns = started.elapsed().as_nanos() as u64;
-                // Diagnostic for the deployment's 2 MiB PMD geometry. Matching
-                // VA/file-offset residues matters, not only an aligned length.
-                let va_mod_2m = mapped.as_slice().as_ptr() as usize % (2 << 20);
-                let offset_mod_2m = offset % (2 << 20);
-                tracing::info!(
-                    collapse_bytes = length,
-                    source_offset = offset,
-                    collapse_succeeded = (errno == 0),
-                    collapse_errno = errno,
-                    collapse_hint_errno = hint_errno,
-                    collapse_ns = elapsed_ns,
-                    collapse_initial_errno = outcome.initial_errno,
-                    collapse_retries = outcome.retries,
-                    collapse_writeback_ns = outcome.writeback_ns,
-                    collapse_writeback_errno = outcome.writeback_errno,
-                    collapse_va_mod_2m = va_mod_2m,
-                    collapse_offset_mod_2m = offset_mod_2m,
-                    collapse_alignment_2m = (va_mod_2m as u64 == offset_mod_2m),
-                    "urma READ file source collapse attempted"
-                );
-                // Ignored B/C probes do not install the application subscriber.
-                // Keep their actual attempt/outcome evidence outside the timer.
-                #[cfg(test)]
-                println!("URMA_BW_COLLAPSE bytes={} offset={} succeeded={} errno={} hint_errno={} elapsed_ns={} initial_errno={} retries={} writeback_ns={} writeback_errno={} va_mod_2m={} offset_mod_2m={}",
-                    length, offset, errno == 0, errno, hint_errno, elapsed_ns,
-                    outcome.initial_errno, outcome.retries, outcome.writeback_ns, outcome.writeback_errno,
-                    va_mod_2m, offset_mod_2m);
-            }
+        if backing == dragonfly_client_config::dfdaemon::UrmaSourceBacking::File {
             return Ok(Self::Mapped(mapped));
         }
         let started = std::time::Instant::now();
@@ -91,6 +51,15 @@ impl ReadSourceMemory {
         // may still retain the opened file. Never claim this also releases the inode.
         Ok(Self::Anonymous(copy))
     }
+    pub(crate) fn backing_name(&self) -> &'static str {
+        match self {
+            Self::Mapped(_) if self.can_register_directly() => "File",
+            Self::Mapped(_) => "MappedCopy",
+            Self::Anonymous(_) => "Anonymous",
+            Self::Bytes(_) => "ReaderCopy",
+        }
+    }
+
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Bytes(bytes) => bytes,
@@ -102,63 +71,6 @@ impl ReadSourceMemory {
     fn can_register_directly(&self) -> bool {
         !matches!(self, Self::Bytes(_))
             && (self.bytes().as_ptr() as usize) % PROVIDER_PAGE_ALIGNMENT == 0
-    }
-}
-
-#[derive(Debug)]
-struct CollapseOutcome {
-    errno: i32,
-    initial_errno: i32,
-    retries: u8,
-    writeback_errno: i32,
-    writeback_ns: u64,
-}
-
-// Dirty/writeback folios can produce EINVAL. Bound recovery to one range
-// writeback and one retry. Other EINVAL causes remain a valid file fallback.
-fn collapse_with_writeback(
-    mut collapse: impl FnMut() -> i32,
-    writeback: impl FnOnce() -> std::io::Result<()>,
-) -> CollapseOutcome {
-    let initial_errno = collapse();
-    let mut outcome = CollapseOutcome {
-        errno: initial_errno,
-        initial_errno,
-        retries: 0,
-        writeback_errno: 0,
-        writeback_ns: 0,
-    };
-    if matches!(initial_errno, libc::EINVAL | libc::EAGAIN | libc::EBUSY) {
-        let started = std::time::Instant::now();
-        let result = writeback();
-        outcome.writeback_ns = started.elapsed().as_nanos() as u64;
-        match result {
-            Ok(()) => {
-                outcome.retries = 1;
-                outcome.errno = collapse();
-            }
-            Err(error) => {
-                outcome.writeback_errno = error.raw_os_error().unwrap_or(libc::EIO);
-            }
-        }
-    }
-    outcome
-}
-
-// Neither advice changes byte contents or invalidates the mapping. The kernel
-// clamps to eligible hugepage boundaries; it may decline or partly succeed.
-// Preserve errno immediately and never convert advisory failure into READ failure.
-fn madvise_source(bytes: &[u8], advice: libc::c_int) -> i32 {
-    // SAFETY: the slice covers a live immutable mmap, which remains owned by the
-    // caller through both advice and subsequent native registration. Only the
-    // HugePage/Collapse advice values above are used; neither discards data.
-    let result = unsafe { libc::madvise(bytes.as_ptr().cast_mut().cast(), bytes.len(), advice) };
-    if result == 0 {
-        0
-    } else {
-        std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO)
     }
 }
 
@@ -465,6 +377,34 @@ mod tests {
     }
 
     #[test]
+    fn backing_labels_follow_actual_memory_instead_of_cached_configuration() {
+        use crate::content::ReadSourceFile;
+        use dragonfly_client_config::dfdaemon::UrmaSourceBacking;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("piece");
+        std::fs::write(&path, vec![7; 8192]).unwrap();
+        let file = ReadSourceFile::open(&path).unwrap();
+        for (backing, expected) in [
+            (UrmaSourceBacking::File, "File"),
+            (UrmaSourceBacking::Anonymous, "Anonymous"),
+        ] {
+            // SAFETY: test fixture remains immutable for both backing types.
+            let memory = unsafe { ReadSourceMemory::from_file(&file, 0, 8192, backing) }.unwrap();
+            assert_eq!(memory.backing_name(), expected);
+        }
+        // SAFETY: a non-aligned immutable range takes the shim copy path.
+        let unaligned = unsafe { file.map_range(1, 8) }.unwrap();
+        assert_eq!(
+            ReadSourceMemory::Mapped(unaligned).backing_name(),
+            "MappedCopy"
+        );
+        assert_eq!(
+            ReadSourceMemory::Bytes(vec![7; 8].into_boxed_slice()).backing_name(),
+            "ReaderCopy"
+        );
+    }
+
+    #[test]
     fn source_drop_retains_keepalive_without_native_cleanup() {
         let drops = Rc::new(Cell::new(0));
         let mut guard = Box::new(Guard(drops.clone()));
@@ -484,97 +424,6 @@ mod tests {
             drop(Box::from_raw(guard_pointer));
         }
         assert_eq!(drops.get(), 1);
-    }
-
-    #[test]
-    fn collapse_retries_only_after_completed_writeback_and_stops_after_one_retry() {
-        let events = std::cell::RefCell::new(Vec::new());
-        let mut calls = 0;
-        let result = collapse_with_writeback(
-            || {
-                events.borrow_mut().push("collapse");
-                calls += 1;
-                if calls == 1 {
-                    libc::EINVAL
-                } else {
-                    0
-                }
-            },
-            || {
-                events.borrow_mut().push("writeback-complete");
-                Ok(())
-            },
-        );
-        assert_eq!(
-            *events.borrow(),
-            vec!["collapse", "writeback-complete", "collapse"]
-        );
-        assert_eq!(result.initial_errno, libc::EINVAL);
-        assert_eq!(result.errno, 0);
-        assert_eq!(result.retries, 1);
-        let mut calls = 0;
-        let result = collapse_with_writeback(
-            || {
-                calls += 1;
-                libc::EINVAL
-            },
-            || Ok(()),
-        );
-        assert_eq!(calls, 2);
-        assert_eq!(result.errno, libc::EINVAL);
-        assert_eq!(result.retries, 1);
-    }
-
-    #[test]
-    fn collapse_does_not_writeback_on_success_or_retry_after_writeback_failure() {
-        for errno in [0, libc::ENOMEM, libc::ENOSYS] {
-            let result = collapse_with_writeback(|| errno, || panic!("unexpected writeback"));
-            assert_eq!(result.errno, errno);
-            assert_eq!(result.retries, 0);
-        }
-        let mut calls = 0;
-        let result = collapse_with_writeback(
-            || {
-                calls += 1;
-                libc::EAGAIN
-            },
-            || Err(std::io::Error::from_raw_os_error(libc::EIO)),
-        );
-        assert_eq!(calls, 1);
-        assert_eq!(result.errno, libc::EAGAIN);
-        assert_eq!(result.writeback_errno, libc::EIO);
-        assert_eq!(result.retries, 0);
-    }
-
-    #[test]
-    fn file_collapse_keeps_small_file_range_usable_when_hugepages_are_unavailable() {
-        use std::io::Write;
-        let mut fixture = tempfile::NamedTempFile::new().unwrap();
-        fixture.write_all(&vec![0x5a; 4096]).unwrap();
-        let file = crate::content::ReadSourceFile::open(fixture.path()).unwrap();
-        // Sub-hugepage writable fixture cannot rely on any kernel/FS THP support.
-        // A failed advice must return the same direct-registerable file bytes.
-        let memory = unsafe {
-            ReadSourceMemory::from_file(
-                &file,
-                0,
-                4096,
-                dragonfly_client_config::dfdaemon::UrmaSourceBacking::FileCollapse,
-            )
-        }
-        .unwrap();
-        assert!(matches!(&memory, ReadSourceMemory::Mapped(_)));
-        assert!(memory.can_register_directly());
-        assert_eq!(memory.bytes(), &[0x5a; 4096]);
-        assert!(unsafe {
-            ReadSourceMemory::from_file(
-                &file,
-                4096,
-                4096,
-                dragonfly_client_config::dfdaemon::UrmaSourceBacking::FileCollapse,
-            )
-        }
-        .is_err());
     }
 
     #[test]

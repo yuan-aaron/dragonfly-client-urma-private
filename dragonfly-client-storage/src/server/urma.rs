@@ -106,6 +106,43 @@ fn client_error(error: UrmaError) -> ClientError {
     ClientError::Unknown(error.to_string())
 }
 
+/// Only a definite admission rejection can use the Piece fallback. Timeout,
+/// native uncertainty and retained registrations must still fail closed.
+async fn cached_source_or_piece<T, F, Fut>(
+    piece_bytes: u64,
+    transfer_timeout: Duration,
+    mut register: F,
+    completion: impl std::future::Future<Output = crate::urma::Result<bool>>,
+) -> crate::urma::Result<Option<T>>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = crate::urma::Result<T>>,
+{
+    let deadline = Instant::now() + transfer_timeout / 2;
+    let mut completion = Some(completion);
+    let mut completed = false;
+    loop {
+        match register(completed).await {
+            Ok(source) => return Ok(Some(source)),
+            Err(UrmaError::SourceCacheMiss) if !completed => {
+                if !completion.take().expect("one completion check").await? {
+                    return Ok(None);
+                }
+                completed = true;
+            }
+            Err(UrmaError::SourceCacheCapacity { available_bytes }) => {
+                if available_bytes >= piece_bytes || Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                // Retiring owners still consume their reservation. Yield to
+                // cleanup, reserving half the timeout for the Piece/READ path.
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 enum PieceSource {
     Mapped(MappedPiece),
     Reader(Box<dyn AsyncRead + Send + Unpin>),
@@ -567,49 +604,39 @@ impl UrmaServerHandler {
             })
         };
         let started = Instant::now();
-        // SAFETY: lookup-only cannot create a Source. Current Piece availability
-        // was established above; file identity separates unlink/recreation.
-        let source = match unsafe {
-            self.fabric
-                .register_cached_source(request(Vec::new())?, self.transfer_timeout)
-                .await
-        } {
-            Ok(source) => source,
-            Err(UrmaError::SourceCacheMiss) => {
-                if !self
-                    .storage
+        let source = cached_source_or_piece(
+            storage.piece.length,
+            self.transfer_timeout,
+            |completed| {
+                let request = request(if completed {
+                    vec![0..storage.file.opened_length()]
+                } else {
+                    Vec::new()
+                });
+                async move {
+                    let request =
+                        request.map_err(|error| UrmaError::Protocol(error.to_string()))?;
+                    // SAFETY: the helper supplies completion=true only after
+                    // the exact opened file passed Storage's completion check.
+                    unsafe {
+                        self.fabric
+                            .register_cached_source(request, self.transfer_timeout)
+                            .await
+                    }
+                }
+            },
+            async {
+                self.storage
                     .file_is_complete_for_cache(task_id, &storage)
-                    .await?
-                {
-                    return Ok(None);
-                }
-                if self.read.registration.backing
-                    == dragonfly_client_config::dfdaemon::UrmaSourceBacking::FileCollapse
-                {
-                    let remaining = self
-                        .storage
-                        .content
-                        .release_task_write_fd_for_collapse(task_id)?;
-                    info!(
-                        task_id,
-                        cached_writer_removed = remaining.is_some(),
-                        cached_writer_other_refs = remaining.unwrap_or(0),
-                        "urma READ file collapse cached writer released"
-                    );
-                }
-                // SAFETY: canonical completed disk Pieces cover this whole file;
-                // reuse Dragonfly's existing completed-content immutability contract.
-                unsafe {
-                    self.fabric
-                        .register_cached_source(
-                            request(vec![0..storage.file.opened_length()])?,
-                            self.transfer_timeout,
-                        )
-                        .await
-                }
-                .map_err(client_error)?
-            }
-            Err(error) => return Err(client_error(error)),
+                    .await
+                    .map_err(|error| UrmaError::Protocol(error.to_string()))
+            },
+        )
+        .await
+        .map_err(client_error)?;
+        let Some(source) = source else {
+            debug!(task_id, "Cached Region unavailable; using Piece source");
+            return Ok(None);
         };
         Ok(Some((storage, source, started.elapsed().as_nanos() as u64)))
     }
@@ -870,7 +897,7 @@ impl UrmaServerHandler {
         });
         let source_cached = cached.is_some();
         let source_open_start = Instant::now();
-        let (published, source_open_ns, source_copy_ns) = if let Some((
+        let (published, source_open_ns, source_copy_ns, actual_backing) = if let Some((
             _storage,
             source,
             register_ns,
@@ -887,7 +914,11 @@ impl UrmaServerHandler {
                     )
                     .await
             };
-            (result, 0, 0)
+            let backing = match self.read.registration.backing {
+                dragonfly_client_config::dfdaemon::UrmaSourceBacking::File => "File",
+                dragonfly_client_config::dfdaemon::UrmaSourceBacking::Anonymous => "Anonymous",
+            };
+            (result, 0, 0, backing)
         } else {
             let source = self
                 .open_piece_source(locator.kind, &locator.task_id, &piece_id)
@@ -919,6 +950,7 @@ impl UrmaServerHandler {
                 }
             };
             let source_copy_ns = source_copy_start.elapsed().as_nanos() as u64;
+            let backing = memory.backing_name();
             let token = ReadToken::new(next_read_token()?);
 
             // SAFETY: the existing Piece path provides completed immutable bytes.
@@ -934,7 +966,7 @@ impl UrmaServerHandler {
                     )
                     .await
             };
-            (result, source_open_ns, source_copy_ns)
+            (result, source_open_ns, source_copy_ns, backing)
         };
         let (parent, pending) = match published {
             Ok(published) => published,
@@ -954,7 +986,8 @@ impl UrmaServerHandler {
             task_id = %locator.task_id,
             piece_id,
             source_cached,
-            source_backing = ?self.read.registration.backing,
+            source_backing = %actual_backing,
+            configured_source_backing = ?self.read.registration.backing,
             source_id = ?pending.source_id,
             source_e2e_ns = source_e2e_start.elapsed().as_nanos() as u64,
             source_open_ns,
@@ -1081,6 +1114,81 @@ impl UrmaServerHandler {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn cache_pressure_uses_piece_or_waits_for_verified_cleanup() {
+        use std::collections::VecDeque;
+        use UrmaError::{SourceCacheCapacity, SourceCacheMiss};
+        for (results, expected, expected_calls) in [
+            (
+                vec![
+                    Err(SourceCacheMiss),
+                    Err(SourceCacheCapacity { available_bytes: 8 }),
+                ],
+                None,
+                vec![false, true],
+            ),
+            (
+                vec![
+                    Err(SourceCacheMiss),
+                    Err(SourceCacheCapacity { available_bytes: 0 }),
+                    Ok(7),
+                ],
+                Some(7),
+                vec![false, true, true],
+            ),
+        ] {
+            let mut results = VecDeque::from(results);
+            let mut calls = Vec::new();
+            let result = cached_source_or_piece(
+                8,
+                Duration::from_secs(1),
+                |completed| {
+                    calls.push(completed);
+                    std::future::ready(results.pop_front().expect("unexpected registration"))
+                },
+                std::future::ready(Ok(true)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(calls, expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_fallback_does_not_hide_uncertainty_or_register_incomplete_file() {
+        let error = UrmaError::Protocol("registration retained".into());
+        let result = cached_source_or_piece::<u8, _, _>(
+            8,
+            Duration::from_secs(1),
+            |_| std::future::ready(Err(error.clone())),
+            std::future::ready(Ok(true)),
+        )
+        .await;
+        assert_eq!(result, Err(error));
+        let result = cached_source_or_piece::<u8, _, _>(
+            8,
+            Duration::from_secs(1),
+            |completed| {
+                assert!(!completed, "incomplete file must not be registered");
+                std::future::ready(Err(UrmaError::SourceCacheMiss))
+            },
+            std::future::ready(Ok(false)),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        let result = cached_source_or_piece::<u8, _, _>(
+            8,
+            Duration::ZERO,
+            |_| std::future::ready(Err(UrmaError::SourceCacheCapacity { available_bytes: 0 })),
+            std::future::ready(Ok(true)),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none(), "capacity wait must be bounded");
+    }
 
     #[test]
     fn read_token_allocator_never_wraps_or_reuses_zero() {

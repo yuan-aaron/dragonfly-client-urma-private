@@ -144,6 +144,10 @@ impl<K, R: ChildResources> ReadOwners<K, R> {
     pub(crate) fn contains(&self, id: ReadOwnerId) -> bool {
         self.registry.state(id).is_ok()
     }
+    pub(crate) fn available_source_bytes(&self) -> u64 {
+        self.registry.available_source_bytes()
+    }
+
     pub(crate) fn usage(&self) -> ReadUsage {
         self.registry.usage()
     }
@@ -1060,6 +1064,7 @@ mod tests {
         assert_eq!(*claims[1].updates.borrow(), CacheState::Retiring);
         assert_eq!(*claims[2].updates.borrow(), CacheState::Ready);
         assert_eq!(owners.usage().source_bytes, 256);
+        assert_eq!(owners.available_source_bytes(), 0);
         assert_eq!(owners.cached_cleanup_candidates(), vec![claims[1].source]);
         // SAFETY: this test models worker metadata with no native resources.
         let proof = unsafe { VerifiedRetirement::new(claims[1].source) };
@@ -1067,6 +1072,7 @@ mod tests {
             .complete_worker_cleanup(claims[1].source, Ok(ReapDecision::Retired(proof)))
             .unwrap();
         assert_eq!(owners.usage().source_bytes, 192);
+        assert_eq!(owners.available_source_bytes(), 64);
         let retry = owners
             .claim_cached_source(request("e"), pressure_time)
             .unwrap();

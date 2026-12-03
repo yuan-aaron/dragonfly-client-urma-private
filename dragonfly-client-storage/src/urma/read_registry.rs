@@ -426,6 +426,22 @@ impl<T> ReadOwnerRegistry<T> {
         )
     }
 
+    /// Physical availability only, including reservations and retiring owners.
+    /// This snapshot does not reserve bytes or bypass peer/quarantine checks.
+    pub(crate) fn available_source_bytes(&self) -> u64 {
+        let usage = self.usage();
+        if usage.source_entries >= self.budget.source.entries
+            || usage.entries >= self.budget.total.entries
+        {
+            return 0;
+        }
+        self.budget
+            .source
+            .bytes
+            .saturating_sub(usage.source_bytes)
+            .min(self.budget.total.bytes.saturating_sub(usage.bytes))
+    }
+
     fn reserve_physical(
         &mut self,
         owner_peer: ReadPeer,

@@ -10,6 +10,11 @@ pub enum Error {
     AlreadyInitialized,
     /// Lookup-only request found no registered Region; no reservation was created.
     SourceCacheMiss,
+    /// No Region reservation or native operation was created. The snapshot is
+    /// advisory; a later Piece reservation must still pass the registry.
+    SourceCacheCapacity {
+        available_bytes: u64,
+    },
     InvalidConfiguration(String),
     Protocol(String),
     StartupTimeout {
@@ -67,6 +72,9 @@ pub(crate) fn native_error(operation: &'static str, error: FfiError) -> Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SourceCacheCapacity { available_bytes } => {
+                write!(f, "source cache capacity exhausted ({available_bytes} physical bytes available)")
+            }
             Self::SourceCacheMiss => write!(f, "source cache miss"),
             Self::AlreadyInitialized => {
                 write!(f, "an URMA runtime already owns process-global liburma")
